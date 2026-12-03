@@ -66,7 +66,9 @@ def _fail(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
+    result["grant"] = None
+    result["applied"] = []
     return result
 
 
@@ -76,7 +78,7 @@ def tenants(name=None):
         return {key: dict(value) for key, value in TENANTS.items()}
     if name not in TENANTS:
         raise ValueError(ERROR)
-    return dict(TENANTS[DEFAULT_TENANT], tenant=name)
+    return dict(TENANTS[name], tenant=name)
 
 
 def grants():
@@ -86,7 +88,11 @@ def grants():
 
 def encode_claim(claim):
     """Write the eleven byte claim blob."""
-    body = _pad(str(claim["user"]).encode("ascii"), 8)
+    try:
+        user_bytes = str(claim["user"]).encode("ascii")
+    except (KeyError, TypeError, UnicodeEncodeError) as exc:
+        raise ValueError(ERROR) from exc
+    body = _pad(user_bytes, 8)
     flags = int(claim["flags"])
     risk = int(claim["risk"])
     tenant = str(claim["tenant"])
@@ -99,13 +105,16 @@ def encode_claim(claim):
 
 def decode_claim(blob):
     """Read the eleven byte claim blob, refusing bits and risks out of range."""
-    data = bytes(blob)
+    try:
+        data = bytes(blob)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(ERROR) from exc
     if len(data) != BLOB_LEN:
         raise ValueError(ERROR)
     flags = data[8]
     risk = data[9]
     tenant = TENANT_NAMES.get(data[10])
-    if tenant is None:
+    if flags & ~MASK_LIMIT or not 0 <= risk <= MAX_RISK or tenant is None:
         raise ValueError(ERROR)
     return {
         "user": _unpad(data[0:8]),
@@ -121,13 +130,14 @@ def matches(claim, name):
         raise ValueError(ERROR)
     conditions = POLICIES[name]["conditions"]
     flags = int(claim["flags"])
+    risk = int(claim["risk"])
     if conditions["compliant"] and not flags & 0x01:
         return False
     if conditions["trusted"] and not flags & 0x02:
         return False
     if conditions["modern"] and not flags & 0x04:
         return False
-    return True
+    return risk <= conditions["max_risk"]
 
 
 def strongest(names):
@@ -137,7 +147,7 @@ def strongest(names):
     for name in names:
         if name not in GRANTS:
             raise ValueError(ERROR)
-    return max(names)
+    return max(names, key=GRANTS.index)
 
 
 def evaluate(claim, policy_names=None):
@@ -162,18 +172,18 @@ def evaluate(claim, policy_names=None):
         return _fail(result, "parse", "malformed_claim")
     if not 0 <= risk <= MAX_RISK or tenant not in TENANTS:
         return _fail(result, "parse", "malformed_claim")
-    if any(name not in POLICIES for name in names):
+    if any(not isinstance(name, str) or name not in POLICIES for name in names):
         return _fail(result, "parse", "malformed_claim")
     entry = TENANTS[tenant]
-    if risk >= entry["risk_cap"]:
+    if risk > entry["risk_cap"]:
         return _fail(result, "tenant", "risk_cap_exceeded")
     applied = [
         name
         for name in names
-        if matches(claim, name)
+        if matches(claim, name) and user not in EXCLUSIONS.get(name, ())
     ]
     grants_found = [POLICIES[name]["grant"] for name in applied]
-    outcome = grants_found[0] if grants_found else "allow"
+    outcome = strongest(grants_found)
     result["state"] = outcome
     result["stage"] = "settle"
     result["stages"] = list(STAGES)
